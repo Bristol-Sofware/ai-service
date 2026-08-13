@@ -1,10 +1,11 @@
-"""Recording webhook — Twilio POSTs here when a recording is ready."""
+"""Recording webhook -- Twilio POSTs here when a recording is ready."""
 from pathlib import Path
 
 import structlog
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 
+from api.routes.calls import validate_twilio_signature
 from config import settings
 
 logger = structlog.get_logger()
@@ -13,7 +14,7 @@ router = APIRouter()
 RECORDINGS_DIR = Path("logs") / "recordings"
 
 
-@router.post("/recordings/callback")
+@router.post("/recordings/callback", dependencies=[Depends(validate_twilio_signature)])
 async def recording_callback(request: Request):
     form = await request.form()
     call_sid = form.get("CallSid", "")

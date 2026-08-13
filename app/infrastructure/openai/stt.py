@@ -28,6 +28,7 @@ async def transcribe(pcm_8k: bytes) -> str:
     content_type = f"multipart/form-data; boundary={boundary}"
 
     client = get_client()
+
     response = await client.post(
         "/v1/audio/transcriptions",
         content=body,
@@ -35,7 +36,6 @@ async def transcribe(pcm_8k: bytes) -> str:
     )
     response.raise_for_status()
     text = response.json().get("text", "").strip()
-    logger.debug("stt.transcribed", chars=len(text), text=text[:80])
     return text
 
 

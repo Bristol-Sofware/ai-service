@@ -7,6 +7,7 @@ Run with:
 Twilio TwiML should point at:
     <Response><Connect><Stream url="wss://yourdomain/ws/media-stream/{call_id}" /></Connect></Response>
 """
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -18,8 +19,12 @@ from api.routes import calls, recordings, health
 from websocket.handler import router as ws_router
 from infrastructure.openai import startup as openai_startup, shutdown as openai_shutdown
 from infrastructure.redis.session_store import store as session_store
-import uvicorn 
+from infrastructure.rabbitmq.consumer import CallJobConsumer
+import uvicorn
+
 logger = structlog.get_logger()
+
+_job_consumer = CallJobConsumer()
 
 
 @asynccontextmanager
@@ -36,6 +41,15 @@ async def lifespan(app: FastAPI):
         redis_url=settings.REDIS_URL,
         ttl=settings.SESSION_TTL_SECONDS,
     )
+
+    # Start RabbitMQ call-job consumer in a daemon thread
+    _consumer_thread = threading.Thread(
+        target=_job_consumer.start,
+        name="rabbitmq-job-consumer",
+        daemon=True,
+    )
+    _consumer_thread.start()
+
     logger.info(
         "startup.ready",
         stt=settings.STT_MODEL,
@@ -47,6 +61,7 @@ async def lifespan(app: FastAPI):
     yield
 
     # ── shutdown ───────────────────────────────────────────────────────────
+    _job_consumer.stop()
     await openai_shutdown()
     await session_store.shutdown()
     logger.info("shutdown.complete")

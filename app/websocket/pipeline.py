@@ -37,7 +37,8 @@ logger = structlog.get_logger()
 
 _SENT_END_RE = re.compile(r"[.!?](?:\s|$)")
 _DTMF_RE = re.compile(r"<DTMF>([\d*#\s]+)</DTMF>", re.IGNORECASE)
-_CLAIM_RE = re.compile(r"<CLAIM_RESULT>\s*(\{.*?\})\s*</CLAIM_RESULT>", re.DOTALL)
+# Matches both a single JSON object and a JSON array (multi-claim responses).
+_CLAIM_RE = re.compile(r"<CLAIM_RESULT>\s*(\{.*?\}|\[.*?\])\s*</CLAIM_RESULT>", re.DOTALL)
 _NOISE_WORDS = frozenset({"you", "i", "a", "the", "okay", "ok", "uh", "um", "hmm", "yeah"})
 
 AUDIO_BLOCK = 6144  # bytes of 24kHz PCM per downsample block (must be divisible by 6)
@@ -80,6 +81,24 @@ async def handle_utterance(
         return "", None
 
     logger.info("pipeline.ivr_said", call_id=session.call_id, text=ivr_text)
+
+    # Log IVR_SPEECH event to transcription store
+    try:
+        from infrastructure.transcription_store import store as transcription_store, TranscriptionEvent
+
+        await transcription_store.insert_event(
+            TranscriptionEvent(
+                call_id=session.call_id,
+                session_id=session.call_sid,
+                timestamp=None,
+                speaker="IVR",
+                speaker_type="ivr",
+                transcription=ivr_text,
+                event_type="IVR_SPEECH",
+            )
+        )
+    except Exception:
+        logger.debug("pipeline.transcription_store_failed", call_id=session.call_id)
 
     full_reply = await _execute_llm_turn(websocket, session, ivr_text, system_prompt)
     return ivr_text, full_reply
@@ -159,6 +178,24 @@ async def _execute_llm_turn(
     full_response = await producer_task
     session.speaking = False
 
+    # Persist LLM response
+    try:
+        from infrastructure.transcription_store import store as transcription_store, TranscriptionEvent
+
+        await transcription_store.insert_event(
+            TranscriptionEvent(
+                call_id=session.call_id,
+                session_id=session.call_sid,
+                timestamp=None,
+                speaker="AI",
+                speaker_type="llm",
+                llm_response=full_response,
+                event_type="LLM_RESPONSE",
+            )
+        )
+    except Exception:
+        logger.debug("pipeline.transcription_store_failed_on_llm", call_id=session.call_id)
+
     # Handle special-mode responses (DTMF / CLAIM_RESULT)
     dtmf_match = _DTMF_RE.search(full_response)
     if dtmf_match:
@@ -178,6 +215,24 @@ async def _stream_sentence(
     session.speaking is set True right before the FIRST audio frame is emitted,
     so the handler only cancels us when real audio is in flight (not during LLM think time).
     """
+    # Record TTS request (sentence-level) before streaming begins
+    try:
+        from infrastructure.transcription_store import store as transcription_store, TranscriptionEvent
+
+        await transcription_store.insert_event(
+            TranscriptionEvent(
+                call_id=session.call_id,
+                session_id=session.call_sid,
+                timestamp=None,
+                speaker="AI",
+                speaker_type="ttstask",
+                transcription=text,
+                event_type="TTS_REQUEST",
+            )
+        )
+    except Exception:
+        logger.debug("pipeline.transcription_store_failed_on_tts_request", call_id=session.call_id)
+
     # Pre-roll 50ms of silence so the IVR has time to switch from playback
     # → listen mode before the first TTS audio arrives.
     for i in range(0, len(_SILENCE_50MS_MULAW), 160):
@@ -220,6 +275,24 @@ async def _stream_sentence(
     except Exception as exc:
         logger.error("ws.tts_error", call_id=session.call_id, error=str(exc))
 
+    # Record TTS response completed for this sentence
+    try:
+        from infrastructure.transcription_store import store as transcription_store, TranscriptionEvent
+
+        await transcription_store.insert_event(
+            TranscriptionEvent(
+                call_id=session.call_id,
+                session_id=session.call_sid,
+                timestamp=None,
+                speaker="AI",
+                speaker_type="tts",
+                transcription=text,
+                event_type="TTS_RESPONSE",
+            )
+        )
+    except Exception:
+        logger.debug("pipeline.transcription_store_failed_on_tts_response", call_id=session.call_id)
+
     await _send_mark(websocket, session, "reply_end")
 
 
@@ -233,6 +306,22 @@ async def _send_dtmf(
         await asyncio.sleep(0.02)
     await _send_mark(websocket, session, f"dtmf_{digits}")
     logger.info("ws.dtmf_sent", call_id=session.call_id, digits=digits)
+    try:
+        from infrastructure.transcription_store import store as transcription_store, TranscriptionEvent
+
+        await transcription_store.insert_event(
+            TranscriptionEvent(
+                call_id=session.call_id,
+                session_id=session.call_sid,
+                timestamp=None,
+                speaker="AI",
+                speaker_type="dtmf",
+                transcription=f"<DTMF>{digits}</DTMF>",
+                event_type="AUDIO_SENT_TO_TWILIO",
+            )
+        )
+    except Exception:
+        logger.debug("pipeline.transcription_store_failed_on_dtmf", call_id=session.call_id)
 
 
 # ── Twilio frame I/O ──────────────────────────────────────────────────────────
@@ -277,6 +366,22 @@ async def send_clear(websocket: "WebSocket", session: CallSession) -> None:
             json.dumps({"event": "clear", "streamSid": session.stream_sid})
         )
         logger.info("ws.audio_cleared", call_id=session.call_id)
+        try:
+            from infrastructure.transcription_store import store as transcription_store, TranscriptionEvent
+
+            await transcription_store.insert_event(
+                TranscriptionEvent(
+                    call_id=session.call_id,
+                    session_id=session.call_sid,
+                    timestamp=None,
+                    speaker="SYSTEM",
+                    speaker_type="system",
+                    transcription="Audio cleared / interrupted",
+                    event_type="INTERRUPTION",
+                )
+            )
+        except Exception:
+            logger.debug("pipeline.transcription_store_failed_on_clear", call_id=session.call_id)
     except RuntimeError:
         pass
 

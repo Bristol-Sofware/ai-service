@@ -1,17 +1,18 @@
 """
 Claim-status + outbound call REST endpoints.
 
-POST /calls/claim-status   — initiate an insurance IVR call
-GET  /calls/{call_id}/result — poll for extracted claim data
-POST /calls/outbound       — generic outbound call
-GET|POST /twiml/{call_id}  — TwiML webhook served to Twilio on answer
+POST /calls/claim-status   -- initiate an insurance IVR call
+GET  /calls/{call_id}/result -- poll for extracted claim data
+POST /calls/outbound       -- generic outbound call
+GET|POST /twiml/{call_id}  -- TwiML webhook served to Twilio on answer
 """
 import uuid
 
 import structlog
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel
+from twilio.request_validator import RequestValidator
 from twilio.rest import Client
 
 from config import settings
@@ -22,12 +23,44 @@ logger = structlog.get_logger()
 router = APIRouter()
 
 
-# ── Claim-status ──────────────────────────────────────────────────────────────
+# ---------------------------------------------------------------------------
+# Twilio webhook signature validation dependency
+# ---------------------------------------------------------------------------
+
+async def validate_twilio_signature(request: Request) -> None:
+    """
+    FastAPI dependency that validates the X-Twilio-Signature header on every
+    Twilio webhook / TwiML request.  Raises HTTP 403 if the signature is
+    missing or invalid.
+
+    Validation is skipped when TWILIO_AUTH_TOKEN is not configured so local
+    development without real credentials still works.
+    """
+    auth_token = settings.TWILIO_AUTH_TOKEN
+    if not auth_token:
+        logger.warning("twilio_signature.skipped", reason="TWILIO_AUTH_TOKEN not set")
+        return
+
+    signature = request.headers.get("X-Twilio-Signature", "")
+    url = str(request.url)
+
+    params: dict = {}
+    content_type = request.headers.get("content-type", "")
+    if "application/x-www-form-urlencoded" in content_type:
+        form = await request.form()
+        params = dict(form)
+
+    validator = RequestValidator(auth_token)
+    if not validator.validate(url, params, signature):
+        logger.warning("twilio_signature.invalid", url=url)
+        raise HTTPException(status_code=403, detail="Invalid Twilio signature")
+
+
+# Claim-status
 
 @router.post("/calls/claim-status")
 async def initiate_claim_status(req: ClaimStatusRequest):
     call_id = await claim_status_service.create_session(req)
-
     twiml_url = f"{settings.PUBLIC_BASE_URL}/twiml/{call_id}"
     client = Client(settings.TWILIO_ACCOUNT_SID, settings.TWILIO_AUTH_TOKEN)
     call = client.calls.create(
@@ -40,14 +73,8 @@ async def initiate_claim_status(req: ClaimStatusRequest):
         recording_status_callback_method="POST",
     )
     await claim_status_service.update_call_sid(call_id, call.sid)
-
-    logger.info(
-        "claim_status.call_initiated",
-        call_id=call_id,
-        call_sid=call.sid,
-        insurance=req.insurance_name,
-        to=req.insurance_phone_number,
-    )
+    logger.info("claim_status.call_initiated", call_id=call_id, call_sid=call.sid,
+                insurance=req.insurance_name, to=req.insurance_phone_number)
     return {"call_id": call_id, "call_sid": call.sid}
 
 
@@ -59,7 +86,7 @@ async def get_call_result(call_id: str):
     return result
 
 
-# ── Outbound (generic) ────────────────────────────────────────────────────────
+# Outbound (generic)
 
 class OutboundCallRequest(BaseModel):
     to: str
@@ -76,9 +103,13 @@ async def initiate_outbound(req: OutboundCallRequest):
     return {"call_id": call_id, "call_sid": call_sid}
 
 
-# ── TwiML webhook ─────────────────────────────────────────────────────────────
+# TwiML webhook -- Twilio signature required
 
-@router.api_route("/twiml/{call_id}", methods=["GET", "POST"])
+@router.api_route(
+    "/twiml/{call_id}",
+    methods=["GET", "POST"],
+    dependencies=[Depends(validate_twilio_signature)],
+)
 async def twiml_webhook(call_id: str, request: Request):
     ws_url = (
         settings.PUBLIC_BASE_URL
