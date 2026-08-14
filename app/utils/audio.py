@@ -100,3 +100,19 @@ def normalize_pcm16(pcm_bytes: bytes, target_rms: int = 6000) -> bytes:
 
 def pcm16_bytes_to_float32(pcm_bytes: bytes) -> np.ndarray:
     return np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def trim_trailing_silence(pcm: bytes, silence_ms: float, sample_rate: int = 8000) -> bytes:
+    """
+    Remove trailing silence from a PCM byte string.
+
+    silence_ms is the accumulated silence at the end of the buffer
+    (session.silence_ms). Returns pcm unchanged if silence_ms is zero
+    or the trim would consume the entire buffer.
+    """
+    if silence_ms <= 0.0:
+        return pcm
+    trim_bytes = int(silence_ms / 1000.0 * sample_rate) * 2
+    if trim_bytes >= len(pcm):
+        return pcm
+    return pcm[:-trim_bytes]

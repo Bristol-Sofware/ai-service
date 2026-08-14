@@ -3,6 +3,14 @@ Claim-status business logic.
 
 Wraps the session store (Redis / in-memory) so the WebSocket handler
 and REST API both read/write through one consistent interface.
+
+Redis layout per call_id:
+  claim_data    — original request fields (for audit / replay)
+  claim_context — structured ClaimContext dict (loaded once into CallSession)
+  current_state — IVRState.value string (synced from CallSession after each turn)
+  call_sid      — Twilio call SID (set after dial)
+  result_status — "pending" | "complete" | "failed"
+  result        — ClaimStatusResult dict (set on complete/fail)
 """
 import asyncio
 import uuid
@@ -19,19 +27,29 @@ logger = structlog.get_logger()
 
 
 async def create_session(req: ClaimStatusRequest) -> str:
-    """Store a new claim session and return its call_id."""
-    from prompts.claim_status import build as build_prompt
+    """Persist a new claim session and return its call_id."""
+    from domain.models.claim_context import ClaimContext
 
     call_id = req.call_id or str(uuid.uuid4())
+    ctx = ClaimContext.from_request(req)
+
     await store.set(
         call_id,
         {
             "claim_data": req.model_dump(),
+            "claim_context": ctx.model_dump(),
+            "current_state": "initial",
             "call_sid": None,
             "result_status": "pending",
             "result": None,
-            "system_prompt": build_prompt(req),
         },
+    )
+    logger.info(
+        "claim_status.session_created",
+        call_id=call_id,
+        patient=req.patient_name,
+        insurance=req.insurance_name,
+        dos=req.procedure_date,
     )
     return call_id
 
@@ -42,6 +60,12 @@ async def get_session(call_id: str) -> dict | None:
 
 async def update_call_sid(call_id: str, call_sid: str) -> None:
     await store.update(call_id, {"call_sid": call_sid})
+
+
+async def update_ivr_state(call_id: str, state: Any) -> None:
+    """Persist the current IVR state after each turn (fire-and-forget friendly)."""
+    state_val = state.value if hasattr(state, "value") else str(state)
+    await store.update(call_id, {"current_state": state_val})
 
 
 async def complete_session(
@@ -57,6 +81,7 @@ async def complete_session(
         call_id,
         {"result_status": "complete", "result": result.model_dump()},
     )
+    logger.info("claim_status.completed", call_id=call_id, result=result.model_dump())
 
 
 async def fail_session(call_id: str, raw_transcript: list[dict]) -> None:

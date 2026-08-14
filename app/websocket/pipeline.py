@@ -28,6 +28,7 @@ import structlog
 from config import settings
 from domain.models.session import CallSession
 from infrastructure.openai import llm, tts
+from prompts.context_builder import LLM_CONTEXT_TURNS
 from utils import audio as audio_utils, dtmf as dtmf_utils
 
 if TYPE_CHECKING:
@@ -37,8 +38,14 @@ logger = structlog.get_logger()
 
 _SENT_END_RE = re.compile(r"[.!?](?:\s|$)")
 _DTMF_RE = re.compile(r"<DTMF>([\d*#\s]+)</DTMF>", re.IGNORECASE)
-_CLAIM_RE = re.compile(r"<CLAIM_RESULT>\s*(\{.*?\})\s*</CLAIM_RESULT>", re.DOTALL)
-_NOISE_WORDS = frozenset({"you", "i", "a", "the", "okay", "ok", "uh", "um", "hmm", "yeah"})
+_CLAIM_RE = re.compile(r"<CLAIM_RESULT>\s*(\{.*?\}|\[.*?\])\s*</CLAIM_RESULT>", re.DOTALL)
+_NOISE_WORDS = frozenset({
+    "you", "i", "a", "the", "okay", "ok", "uh", "um", "hmm", "yeah",
+    # IVR sentence fragments caught when VAD fires mid-speech
+    "please", "thank", "thanks", "sorry", "hold", "moment", "wait",
+})
+# Matches LLM-generated silence markers: [SILENT], *wait silently*, [silence], etc.
+_SILENT_RE = re.compile(r"^\s*(\[SILENT\]|\[silence\]|\*[^*]+\*|\[.*?\])\s*$", re.IGNORECASE)
 
 AUDIO_BLOCK = 6144  # bytes of 24kHz PCM per downsample block (must be divisible by 6)
 
@@ -82,6 +89,12 @@ async def handle_utterance(
     logger.info("pipeline.ivr_said", call_id=session.call_id, text=ivr_text)
 
     full_reply = await _execute_llm_turn(websocket, session, ivr_text, system_prompt)
+
+    # LLM chose to wait silently — suppress TTS and history recording
+    if full_reply and _SILENT_RE.match(full_reply):
+        logger.debug("pipeline.silent_wait", call_id=session.call_id, ivr_text=ivr_text)
+        return "", None
+
     return ivr_text, full_reply
 
 
@@ -108,7 +121,7 @@ async def _execute_llm_turn(
         special_mode = False
 
         async for token in llm.stream_tokens(
-            session.conversation_history, user_text, system_prompt
+            session.conversation_history[-LLM_CONTEXT_TURNS:], user_text, system_prompt
         ):
             full_buf += token
             if special_mode:
@@ -124,11 +137,12 @@ async def _execute_llm_turn(
                     break
                 sentence = sent_buf[: m.end()].strip()
                 sent_buf = sent_buf[m.end():]
-                if sentence:
+                if sentence and not _SILENT_RE.match(sentence):
                     await sentence_q.put(sentence)
 
-        if sent_buf.strip() and not special_mode:
-            await sentence_q.put(sent_buf.strip())
+        tail = sent_buf.strip()
+        if tail and not special_mode and not _SILENT_RE.match(tail):
+            await sentence_q.put(tail)
 
         await sentence_q.put(None)
         return full_buf

@@ -2,7 +2,7 @@
 WebSocket endpoint for Twilio Media Streams.
 
 Twilio message sequence:
-  start  → build CallSession, load claim metadata
+  start  → build CallSession, load claim context once from Redis
   media  → VAD accumulation → utterance detection → pipeline
   stop   → close session / mark claim failed
 """
@@ -15,6 +15,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from config import settings
 from domain.models.session import CallSession
+from prompts.context_builder import LLM_CONTEXT_TURNS, build_system_prompt, infer_next_state, update_state
 from utils import audio as audio_utils
 from websocket import pipeline
 from services import claim_status_service, outbound_service
@@ -26,6 +27,9 @@ _DEFAULT_PROMPT = (
     "You are an AI voice agent on a phone call. "
     "Keep responses short (1-2 sentences), natural to speak aloud."
 )
+
+# Maximum PCM buffer before force-flushing (~30s at 8kHz prevents unbounded accumulation)
+_MAX_UTTERANCE_MS = 30_000
 
 
 @router.websocket("/ws/media-stream/{call_id}")
@@ -49,6 +53,9 @@ async def media_stream(websocket: WebSocket, call_id: str) -> None:
                     stream_sid=start.get("streamSid", ""),
                 )
                 logger.info("ws.stream_started", call_sid=session.call_sid, call_id=call_id)
+
+                # Load claim context once — no Redis GET needed per utterance
+                await _load_claim_context(session)
 
                 # Generic outbound call: speak the stored greeting immediately
                 greeting = await outbound_service.pop_greeting(call_id)
@@ -97,9 +104,38 @@ async def media_stream(websocket: WebSocket, call_id: str) -> None:
             await _finalize(session)
 
 
+# ── Claim context loader (called once per call at stream start) ───────────────
+
+async def _load_claim_context(session: CallSession) -> None:
+    """Load structured claim context and persisted state from Redis into session."""
+    cs_session = await claim_status_service.get_session(session.call_id)
+    if not cs_session:
+        return
+    claim_ctx_data = cs_session.get("claim_context")
+    if claim_ctx_data:
+        from domain.models.claim_context import ClaimContext
+        session.claim_context = ClaimContext.model_validate(claim_ctx_data)
+    current_state_val = cs_session.get("current_state")
+    if current_state_val:
+        from domain.models.claim_context import IVRState
+        try:
+            session.ivr_state = IVRState(current_state_val)
+        except ValueError:
+            pass
+    logger.info(
+        "ws.claim_context_loaded",
+        call_id=session.call_id,
+        has_context=session.claim_context is not None,
+        state=session.ivr_state.value,
+    )
+
+
 # ── VAD ───────────────────────────────────────────────────────────────────────
 
 def _accumulate(session: CallSession, pcm: bytes, chunk_ms: float) -> None:
+    # Discard inbound audio while TTS is playing to suppress echo accumulation
+    if session.speaking:
+        return
     session.pcm_buffer.extend(pcm)
     if audio_utils.is_silence(pcm, settings.VAD_SILENCE_THRESHOLD):
         session.silence_ms += chunk_ms
@@ -109,6 +145,8 @@ def _accumulate(session: CallSession, pcm: bytes, chunk_ms: float) -> None:
 
 def _has_utterance(session: CallSession) -> bool:
     buffered_ms = len(session.pcm_buffer) / 2 / settings.TWILIO_SAMPLE_RATE * 1000
+    if buffered_ms >= _MAX_UTTERANCE_MS:
+        return True  # force-flush to prevent unbounded buffer growth
     return (
         session.silence_ms >= settings.SILENCE_MS_TO_END_UTTERANCE
         and buffered_ms >= settings.MIN_UTTERANCE_MS
@@ -118,8 +156,9 @@ def _has_utterance(session: CallSession) -> bool:
 def _pop_utterance(session: CallSession) -> bytes:
     audio = bytes(session.pcm_buffer)
     session.pcm_buffer = bytearray()
+    silence_ms = session.silence_ms
     session.silence_ms = 0.0
-    return audio
+    return audio_utils.trim_trailing_silence(audio, silence_ms)
 
 
 # ── Utterance handling ────────────────────────────────────────────────────────
@@ -139,8 +178,16 @@ async def _handle_utterance(
 async def _process_utterance(
     websocket: WebSocket, session: CallSession, utterance_pcm_8k: bytes
 ) -> None:
-    cs_session = await claim_status_service.get_session(session.call_id)
-    system_prompt = cs_session["system_prompt"] if cs_session else _DEFAULT_PROMPT
+    # Build prompt locally — zero Redis calls on the hot path
+    system_prompt = build_system_prompt(session)
+
+    logger.info(
+        "LLM_CONTEXT",
+        call_id=session.call_id,
+        state=session.ivr_state.value,
+        history_turns=min(len(session.conversation_history), LLM_CONTEXT_TURNS),
+        claim_context_loaded=session.claim_context is not None,
+    )
 
     # STT → LLM → TTS/DTMF (full pipeline)
     ivr_text, raw_reply = await pipeline.handle_utterance(
@@ -150,14 +197,18 @@ async def _process_utterance(
     if not ivr_text or raw_reply is None:
         return
 
-    # Update conversation history with what the IVR said
+    # Advance IVR state based on what the IVR just said
+    next_state = infer_next_state(ivr_text, session.ivr_state)
+    state_changed = update_state(session, next_state)
+
+    # Append IVR turn to full transcript
     session.conversation_history.append({"role": "user", "content": ivr_text})
 
     # Extract claim result if this is a claim-status call
     claim_data: dict | None = None
     after_claim = raw_reply
 
-    if cs_session:
+    if session.claim_context is not None:
         claim_data, after_claim = pipeline.extract_claim_result(raw_reply)
         if claim_data:
             _reserved = {"call_id", "status", "raw_transcript"}
@@ -176,13 +227,22 @@ async def _process_utterance(
                 **claim_fields,
             )
             session.pending_hangup = True
+            from domain.models.claim_context import IVRState
+            update_state(session, IVRState.COMPLETE)
+            state_changed = True
             logger.info(
                 "claim_status.result_extracted",
                 call_id=session.call_id,
                 claim=claim_data,
             )
 
-    # Record what the assistant actually did in the conversation history
+    # Persist state to Redis only when it changed (fire-and-forget)
+    if state_changed:
+        asyncio.create_task(
+            claim_status_service.update_ivr_state(session.call_id, session.ivr_state)
+        )
+
+    # Record assistant action in transcript
     dtmf_digits, speak_text = pipeline.extract_dtmf(after_claim)
     action_record = speak_text or (
         f"<DTMF>{dtmf_digits}</DTMF>" if dtmf_digits else ""
@@ -190,9 +250,9 @@ async def _process_utterance(
     session.conversation_history.append({"role": "assistant", "content": action_record})
 
     # Hang up after claim data is confirmed
-    if session.pending_hangup and cs_session and cs_session.get("call_sid"):
+    if session.pending_hangup:
         asyncio.create_task(
-            claim_status_service.hangup(cs_session["call_sid"])
+            claim_status_service.hangup(session.call_sid)
         )
 
 

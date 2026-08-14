@@ -1,6 +1,12 @@
 """Per-call session state held in the WebSocket handler."""
+from __future__ import annotations
+
 import asyncio
 import time
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from domain.models.claim_context import ClaimContext, IVRState
 
 
 class CallSession:
@@ -14,9 +20,13 @@ class CallSession:
         "speaking",
         "speaking_since",
         "_utterance_lock",
+        "ivr_state",
+        "claim_context",
     )
 
     def __init__(self, call_id: str, call_sid: str, stream_sid: str) -> None:
+        from domain.models.claim_context import IVRState
+
         self.call_id = call_id
         self.call_sid = call_sid
         self.stream_sid = stream_sid
@@ -27,3 +37,5 @@ class CallSession:
         self.speaking: bool = False
         self.speaking_since: float = 0.0
         self._utterance_lock = asyncio.Lock()
+        self.ivr_state: IVRState = IVRState.INITIAL
+        self.claim_context: ClaimContext | None = None
