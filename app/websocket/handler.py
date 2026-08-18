@@ -275,3 +275,7 @@ async def _finalize(session: CallSession) -> None:
             session.call_id, list(session.conversation_history)
         )
         logger.warning("claim_status.ended_without_result", call_id=session.call_id)
+    # Decrement the concurrency counter. For REST-initiated calls this is a
+    # no-op (counter stays 0), which is safe since decrement() never goes below 0.
+    from infrastructure.rabbitmq.consumer import active_calls
+    active_calls.decrement()

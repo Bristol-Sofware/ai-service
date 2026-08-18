@@ -22,6 +22,7 @@ class CallSession:
         "_utterance_lock",
         "ivr_state",
         "claim_context",
+        "started_at",
     )
 
     def __init__(self, call_id: str, call_sid: str, stream_sid: str) -> None:
@@ -39,3 +40,4 @@ class CallSession:
         self._utterance_lock = asyncio.Lock()
         self.ivr_state: IVRState = IVRState.INITIAL
         self.claim_context: ClaimContext | None = None
+        self.started_at: float = time.monotonic()

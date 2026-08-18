@@ -9,12 +9,15 @@ Redis layout per call_id:
   claim_context — structured ClaimContext dict (loaded once into CallSession)
   current_state — IVRState.value string (synced from CallSession after each turn)
   call_sid      — Twilio call SID (set after dial)
+  recording_url — Twilio recording MP3 URL (set by recording callback)
   result_status — "pending" | "complete" | "failed"
   result        — ClaimStatusResult dict (set on complete/fail)
+  dispatch      — backend dispatch metadata (only present for RabbitMQ-initiated calls)
 """
 import asyncio
 import uuid
-from typing import Any
+from datetime import datetime, timezone
+from typing import Any, TYPE_CHECKING
 
 import structlog
 from twilio.rest import Client
@@ -23,7 +26,14 @@ from config import settings
 from domain.models.claim import ClaimStatusRequest, ClaimStatusResult
 from infrastructure.redis.session_store import store
 
+if TYPE_CHECKING:
+    from infrastructure.rabbitmq.publisher import CallResultPublisher
+
 logger = structlog.get_logger()
+
+# Injected at startup by main.py lifespan.
+# None → result publishing disabled (REST-initiated calls, or RabbitMQ unavailable).
+_publisher: "CallResultPublisher | None" = None
 
 
 async def create_session(req: ClaimStatusRequest) -> str:
@@ -77,11 +87,13 @@ async def complete_session(
         raw_transcript=raw_transcript,
         **claim_fields,
     )
+    session = await store.get(call_id)
     await store.update(
         call_id,
         {"result_status": "complete", "result": result.model_dump()},
     )
-    logger.info("claim_status.completed", call_id=call_id, result=result.model_dump())
+    logger.info("claim_status.completed", call_id=call_id)
+    await _maybe_publish(call_id, "completed", session, result)
 
 
 async def fail_session(call_id: str, raw_transcript: list[dict]) -> None:
@@ -90,10 +102,22 @@ async def fail_session(call_id: str, raw_transcript: list[dict]) -> None:
         status="failed",
         raw_transcript=raw_transcript,
     )
+    session = await store.get(call_id)
     await store.update(
         call_id,
         {"result_status": "failed", "result": result.model_dump()},
     )
+    await _maybe_publish(call_id, "failed", session, result)
+
+
+async def update_recording_url(call_sid: str, recording_url: str) -> None:
+    """Called by the recording webhook to attach the URL to an active session."""
+    call_id = await store.get_sid_index(call_sid)
+    if not call_id:
+        logger.warning("recording.no_session_for_sid", call_sid=call_sid)
+        return
+    await store.update(call_id, {"recording_url": recording_url})
+    logger.info("recording.session_url_updated", call_sid=call_sid, call_id=call_id)
 
 
 async def get_result(call_id: str) -> dict | None:
@@ -117,3 +141,54 @@ def _hangup_sync(call_sid: str) -> None:
         logger.info("claim_status.hung_up", call_sid=call_sid)
     except Exception as exc:
         logger.error("claim_status.hangup_failed", call_sid=call_sid, error=str(exc))
+
+
+async def _maybe_publish(
+    call_id: str,
+    call_status: str,
+    session: dict | None,
+    result: ClaimStatusResult,
+) -> None:
+    """Publish to RabbitMQ only for dispatch-initiated calls (have dispatch metadata)."""
+    if _publisher is None:
+        return
+    dispatch = (session or {}).get("dispatch")
+    if not dispatch:
+        return
+
+    started_at_str = dispatch.get("started_at")
+    call_duration: int | None = None
+    if started_at_str:
+        try:
+            started_at = datetime.fromisoformat(started_at_str)
+            call_duration = int((datetime.now(timezone.utc) - started_at).total_seconds())
+        except Exception:
+            pass
+
+    _skip = {"call_id", "status", "raw_transcript"}
+    collected_fields = {
+        k: v
+        for k, v in result.model_dump().items()
+        if k not in _skip and v is not None
+    }
+
+    result_msg = {
+        "call_id": dispatch.get("call_id"),
+        "batch_id": dispatch.get("batch_id"),
+        "call_code": dispatch.get("call_code"),
+        "organization_id": dispatch.get("organization_id"),
+        "call_status": call_status,
+        "provider_call_sid": (session or {}).get("call_sid"),
+        "call_duration_seconds": call_duration,
+        "recording_url": (session or {}).get("recording_url"),
+        "primary_info": result.disposition,
+        "collected_fields": collected_fields,
+        "call_overview_summary": None,
+        "transcript": result.raw_transcript,
+        "completed_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+    loop = asyncio.get_event_loop()
+    ok = await loop.run_in_executor(None, _publisher.publish_result, result_msg)
+    if not ok:
+        logger.error("claim_status.publish_result_failed", call_id=call_id)

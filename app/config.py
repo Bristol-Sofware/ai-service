@@ -26,7 +26,7 @@ def _env_float(key: str, default: float) -> float:
 class Settings:
     # ── Server ───────────────────────────────────────────────────────────
     HOST: str = field(default_factory=lambda: _env("HOST", "0.0.0.0"))
-    PORT: int = field(default_factory=lambda: _env_int("PORT", 8000))
+    PORT: int = field(default_factory=lambda: _env_int("PORT", 8001))
     PUBLIC_BASE_URL: str = field(default_factory=lambda: _env("PUBLIC_BASE_URL"))
 
     # ── OpenAI (shared key for STT + LLM + TTS) ─────────────────────────
@@ -76,6 +76,19 @@ class Settings:
     # ── HTTP client pool ──────────────────────────────────────────────────
     HTTP_MAX_CONNECTIONS: int = field(default_factory=lambda: _env_int("HTTP_MAX_CONNECTIONS", 200))
     HTTP_KEEPALIVE_CONNECTIONS: int = field(default_factory=lambda: _env_int("HTTP_KEEPALIVE_CONNECTIONS", 50))
+
+    # ── RabbitMQ ──────────────────────────────────────────────────────────
+    RABBITMQ_HOST: str = field(default_factory=lambda: _env("RABBITMQ_HOST", "localhost"))
+    RABBITMQ_PORT: int = field(default_factory=lambda: _env_int("RABBITMQ_PORT", 5672))
+    RABBITMQ_USERNAME: str = field(default_factory=lambda: _env("RABBITMQ_USERNAME", "guest"))
+    RABBITMQ_PASSWORD: str = field(default_factory=lambda: _env("RABBITMQ_PASSWORD", "guest"))
+    RABBITMQ_VHOST: str = field(default_factory=lambda: _env("RABBITMQ_VHOST", "/"))
+
+    # ── Concurrency / dialer limits ───────────────────────────────────────
+    # How many calls the AI service processes concurrently.
+    AI_MAX_CONCURRENT_CALLS: int = field(default_factory=lambda: _env_int("AI_MAX_CONCURRENT_CALLS", 10))
+    # pika prefetch — keep at 1 so calls are dispatched one at a time per worker.
+    RABBITMQ_PREFETCH: int = field(default_factory=lambda: _env_int("RABBITMQ_PREFETCH", 1))
 
 
 settings = Settings()

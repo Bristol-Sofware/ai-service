@@ -6,6 +6,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from config import settings
+from services import claim_status_service
 
 logger = structlog.get_logger()
 router = APIRouter()
@@ -33,6 +34,10 @@ async def recording_callback(request: Request):
 
     mp3_url = recording_url if recording_url.endswith(".mp3") else recording_url + ".mp3"
     local_path = str(RECORDINGS_DIR / f"{call_sid}.mp3")
+
+    # Attach recording URL to the active session so it can be included
+    # in the result message published to the backend.
+    await claim_status_service.update_recording_url(call_sid, mp3_url)
 
     try:
         import httpx

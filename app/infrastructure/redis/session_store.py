@@ -70,6 +70,22 @@ class SessionStore:
         else:
             self._memory.pop(call_id, None)
 
+    # ── SID reverse-index ─────────────────────────────────────────────────
+    # call_sid → call_id, used by the recording webhook to find the session.
+
+    async def set_sid_index(self, call_sid: str, call_id: str) -> None:
+        key = "ivr:sid:" + call_sid
+        if self._redis:
+            await self._redis.setex(key, self._ttl, call_id)
+        else:
+            self._memory["__sid__" + call_sid] = call_id
+
+    async def get_sid_index(self, call_sid: str) -> str | None:
+        key = "ivr:sid:" + call_sid
+        if self._redis:
+            return await self._redis.get(key)
+        return self._memory.get("__sid__" + call_sid)
+
 
 # Module-level singleton — shared across all requests in one process.
 store = SessionStore()
