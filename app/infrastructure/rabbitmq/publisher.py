@@ -79,29 +79,69 @@ class CallResultPublisher:
             message_id=message["message_id"],
         )
 
+        _CONN_ERRORS = (
+            ConnectionResetError,
+            ConnectionError,
+            BrokenPipeError,
+        )
         try:
-            self._conn.channel.basic_publish(
-                exchange=EXCHANGE,
-                routing_key=ROUTING_KEY_RESULTS,
-                body=body,
-                properties=props,
+            import pika.exceptions as _pika_exc
+            _CONN_ERRORS = _CONN_ERRORS + (
+                _pika_exc.StreamLostError,
+                _pika_exc.AMQPConnectionError,
+                _pika_exc.ChannelWrongStateError,
             )
-            logger.info(
-                "RESULT_PUBLISHED",
-                call_id=result.get("call_id"),
-                call_code=result.get("call_code"),
-                batch_id=result.get("batch_id"),
-                call_status=result.get("call_status"),
-                message_id=message["message_id"],
-            )
-            return True
-        except Exception as exc:
-            logger.error(
-                "result_publisher.failed",
-                call_id=result.get("call_id"),
-                error=str(exc),
-            )
-            return False
+        except Exception:
+            pass
+
+        for attempt in range(2):
+            try:
+                self._conn.channel.basic_publish(
+                    exchange=EXCHANGE,
+                    routing_key=ROUTING_KEY_RESULTS,
+                    body=body,
+                    properties=props,
+                )
+                logger.info(
+                    "RESULT_PUBLISHED",
+                    call_id=result.get("call_id"),
+                    call_code=result.get("call_code"),
+                    batch_id=result.get("batch_id"),
+                    call_status=result.get("call_status"),
+                    message_id=message["message_id"],
+                )
+                return True
+            except _CONN_ERRORS as exc:
+                if attempt == 0:
+                    logger.warning(
+                        "result_publisher.reconnecting",
+                        call_id=result.get("call_id"),
+                        error=str(exc),
+                    )
+                    try:
+                        self._conn.connect()
+                    except Exception as reconn_exc:
+                        logger.error(
+                            "result_publisher.reconnect_failed",
+                            call_id=result.get("call_id"),
+                            error=str(reconn_exc),
+                        )
+                        return False
+                else:
+                    logger.error(
+                        "result_publisher.failed",
+                        call_id=result.get("call_id"),
+                        error=str(exc),
+                    )
+                    return False
+            except Exception as exc:
+                logger.error(
+                    "result_publisher.failed",
+                    call_id=result.get("call_id"),
+                    error=str(exc),
+                )
+                return False
+        return False
 
     def __enter__(self):
         self.connect()

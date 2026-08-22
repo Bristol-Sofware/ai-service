@@ -22,6 +22,7 @@ class CallSession:
         "_utterance_lock",
         "ivr_state",
         "claim_context",
+        "template_fields",
         "started_at",
     )
 
@@ -40,4 +41,5 @@ class CallSession:
         self._utterance_lock = asyncio.Lock()
         self.ivr_state: IVRState = IVRState.INITIAL
         self.claim_context: ClaimContext | None = None
+        self.template_fields: list = []
         self.started_at: float = time.monotonic()

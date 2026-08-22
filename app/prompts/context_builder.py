@@ -13,6 +13,7 @@ Also provides:
 """
 from __future__ import annotations
 
+import json
 import re
 from typing import TYPE_CHECKING
 
@@ -23,6 +24,34 @@ if TYPE_CHECKING:
     from domain.models.session import CallSession
 
 logger = structlog.get_logger()
+
+
+def _build_claim_result_json(template_fields: list) -> str:
+    """
+    Build the <CLAIM_RESULT> JSON schema from the template's field_keys.
+    Root field (no parent) is represented by the fixed "status" key so the
+    LLM uses a consistent name that handler.py can remap to the actual
+    template root field_key.  Child fields use their exact template field_key
+    names so they match CallCollectedField lookups directly.
+    """
+    schema: dict = {"status": ""}
+    for tf in template_fields:
+        if tf.get("parent_field_id"):  # child fields only
+            schema[tf["field_key"]] = None
+    if len(schema) == 1:
+        # No child fields in template — fall back to generic schema
+        schema.update({
+            "claim_processed_date": None,
+            "claim_service_date": None,
+            "claim_number": None,
+            "claim_billed_amount": None,
+            "claim_payment_amount": None,
+            "check_number": None,
+            "check_cashed_date": None,
+            "reference_number": None,
+            "denial_reason": None,
+        })
+    return json.dumps(schema, indent=4)
 
 LLM_CONTEXT_TURNS = 6
 
@@ -42,7 +71,8 @@ _MEMBER_ID_RE = re.compile(
     r"\bsponsor\s+number\b|\bmember\s+id\b|\bbeneficiary\b", re.IGNORECASE
 )
 _CONFIRMATION_RE = re.compile(
-    r"\bcorrect\?|\bis that correct\b|\bdid i hear\b|\bis that right\b", re.IGNORECASE
+    r"\bcorrect\?|\bis that correct\b|\bdid i hear\b|\bis that right\b|\bright\?",
+    re.IGNORECASE,
 )
 _MAIN_MENU_RE = re.compile(
     r"\bpress\s+\d\b|\bfor claim status\b|\bmain menu\b", re.IGNORECASE
@@ -103,6 +133,19 @@ def build_system_prompt(session: "CallSession") -> str:
 
     ctx = session.claim_context
 
+    # Build the billed amount as DTMF digits (strip $ and decimal point).
+    _billed_digits = re.sub(r"[^\d]", "", ctx.claim.billed_amount)
+
+    # Build a spoken version of the billed amount for voice mode.
+    # Simple heuristic: split on '.' to get dollars and cents.
+    try:
+        _dollars, _cents = ctx.claim.billed_amount.replace("$", "").replace(",", "").split(".")
+        _spoken_amount = f"{int(_dollars)} dollars and {int(_cents):02d} cents"
+    except Exception:
+        _spoken_amount = ctx.claim.billed_amount
+
+    claim_result_json = _build_claim_result_json(session.template_fields)
+
     claim_section = f"""
 ==========================================================
 CLAIM CONTEXT
@@ -111,11 +154,11 @@ CLAIM CONTEXT
 PATIENT:
   Name: {ctx.patient.name}
   Date of Birth: {ctx.patient.date_of_birth}
+  Date of Birth (spoken — use this EXACTLY, word for word): {ctx.patient.date_of_birth_spoken}
   Address: {ctx.patient.address or 'not provided'}
 
 INSURANCE:
   Name: {ctx.insurance.name}
-  Phone: {ctx.insurance.phone_number}
   Policy ID / Sponsor Number / DBN: {ctx.insurance.policy_id}
 
 PROVIDER:
@@ -130,12 +173,28 @@ CLAIM:
   Date of Service: {ctx.claim.date_of_service}
   Date of Service MMDDYYYY (for DTMF): {ctx.claim.date_of_service_mmddyyyy}
   Billed Amount: {ctx.claim.billed_amount}
+  Billed Amount DTMF digits (no $ or decimal): {_billed_digits}
+  Billed Amount spoken (voice mode): {_spoken_amount}
 
 ==========================================================
 CURRENT IVR STATE
 ==========================================================
 
 {session.ivr_state.name}
+
+==========================================================
+CLAIM RESULT FORMAT (OVERRIDES ALL EARLIER FORMATS — USE THIS ONLY)
+==========================================================
+
+When the IVR announces the final claim result, output IMMEDIATELY and ONLY:
+
+<CLAIM_RESULT>
+{claim_result_json}
+</CLAIM_RESULT>
+
+Populate ONLY what the IVR explicitly stated. Use null for fields not mentioned.
+"status" must be one of: paid, pending, processing, denied, rejected, returned, duplicate, not_found, unable_to_locate
+Amounts: always two decimal places (e.g. 354.84).
 """
 
     return IVR_POLICY + claim_section

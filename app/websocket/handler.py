@@ -115,6 +115,8 @@ async def _load_claim_context(session: CallSession) -> None:
     if claim_ctx_data:
         from domain.models.claim_context import ClaimContext
         session.claim_context = ClaimContext.model_validate(claim_ctx_data)
+    dispatch = cs_session.get("dispatch") or {}
+    session.template_fields = dispatch.get("template_fields") or []
     current_state_val = cs_session.get("current_state")
     if current_state_val:
         from domain.models.claim_context import IVRState
@@ -210,6 +212,23 @@ async def _process_utterance(
 
     if session.claim_context is not None:
         claim_data, after_claim = pipeline.extract_claim_result(raw_reply)
+
+        # Recovery: state machine detected a claim result but LLM didn't emit the tag
+        # (e.g. LLM responded to an embedded fax/repeat offer instead of extracting).
+        # Re-run the LLM with just the IVR text so it can emit <CLAIM_RESULT>.
+        if claim_data is None and next_state.value == "claim_result":
+            logger.warning(
+                "claim_status.recovery_attempt",
+                call_id=session.call_id,
+                ivr_text=ivr_text[:120],
+            )
+            recovery_reply = await pipeline._execute_llm_turn(
+                websocket, session, ivr_text, system_prompt
+            )
+            claim_data, after_claim = pipeline.extract_claim_result(recovery_reply)
+            if claim_data:
+                raw_reply = recovery_reply
+
         if claim_data:
             _reserved = {"call_id", "status", "raw_transcript"}
             claim_fields = {

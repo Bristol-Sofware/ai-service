@@ -64,6 +64,15 @@ class _ActiveCallCounter:
 active_calls = _ActiveCallCounter()
 
 
+def _to_e164(phone: str) -> str:
+    """Strip formatting characters and ensure E.164 (+XXXXXXXXXX) format."""
+    import re
+    digits = re.sub(r"[^\d+]", "", phone.strip())
+    if not digits.startswith("+"):
+        digits = "+" + digits
+    return digits
+
+
 # ── Dispatch consumer ─────────────────────────────────────────────────────────
 
 class CallDispatchConsumer:
@@ -298,6 +307,7 @@ class CallDispatchConsumer:
         if not phone:
             logger.error("dispatch_consumer.missing_phone_number", call_id=call_id)
             return None
+        phone = _to_e164(phone)
 
         try:
             twiml_url = f"{settings.PUBLIC_BASE_URL}/twiml/{call_id}"

@@ -25,6 +25,7 @@ from twilio.rest import Client
 from config import settings
 from domain.models.claim import ClaimStatusRequest, ClaimStatusResult
 from infrastructure.redis.session_store import store
+from utils.transcript import format_call_transcript
 
 if TYPE_CHECKING:
     from infrastructure.rabbitmq.publisher import CallResultPublisher
@@ -85,6 +86,7 @@ async def complete_session(
         call_id=call_id,
         status="complete",
         raw_transcript=raw_transcript,
+        formatted_transcript=format_call_transcript(raw_transcript),
         **claim_fields,
     )
     session = await store.get(call_id)
@@ -101,6 +103,7 @@ async def fail_session(call_id: str, raw_transcript: list[dict]) -> None:
         call_id=call_id,
         status="failed",
         raw_transcript=raw_transcript,
+        formatted_transcript=format_call_transcript(raw_transcript),
     )
     session = await store.get(call_id)
     await store.update(
@@ -172,6 +175,22 @@ async def _maybe_publish(
         if k not in _skip and v is not None
     }
 
+    # Re-key the claim status to match the template's root field_key.
+    # The dispatch message carries the full template field list (with
+    # parent_field_id) so we can identify the root field (no parent) and
+    # store the status under the name the template designer chose (e.g.
+    # "claim_status") rather than the ClaimStatusResult field name
+    # ("disposition").
+    template_fields = dispatch.get("template_fields", [])
+    root_field_key = next(
+        (tf["field_key"] for tf in template_fields if not tf.get("parent_field_id")),
+        None,
+    )
+    if root_field_key and result.disposition:
+        collected_fields[root_field_key] = result.disposition
+        if root_field_key != "disposition":
+            collected_fields.pop("disposition", None)
+
     result_msg = {
         "call_id": dispatch.get("call_id"),
         "batch_id": dispatch.get("batch_id"),
@@ -185,6 +204,7 @@ async def _maybe_publish(
         "collected_fields": collected_fields,
         "call_overview_summary": None,
         "transcript": result.raw_transcript,
+        "formatted_transcript": result.formatted_transcript,
         "completed_at": datetime.now(timezone.utc).isoformat(),
     }
 

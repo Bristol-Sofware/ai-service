@@ -1,5 +1,5 @@
 """Domain models for claim-status calls."""
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 
 class ClaimStatusRequest(BaseModel):
@@ -37,3 +37,16 @@ class ClaimStatusResult(BaseModel):
     reference_number: str | None = None
     denial_reason: str | None = None
     raw_transcript: list[dict] = []
+    formatted_transcript: str | None = None
+
+    @field_validator(
+        "claim_processed_date", "claim_service_date", "claim_number",
+        "claim_billed_amount", "claim_payment_amount", "check_number",
+        "check_cashed_date", "disposition", "reference_number", "denial_reason",
+        mode="before",
+    )
+    @classmethod
+    def _coerce_to_str(cls, v: object) -> str | None:
+        if v is None:
+            return None
+        return str(v) if not isinstance(v, str) else v
