@@ -82,18 +82,31 @@ async def handle_utterance(
         return "", None
 
     words = ivr_text.split()
-    if len(words) == 1 and ivr_text.lower() in _NOISE_WORDS:
+    # Strip punctuation before comparing against noise words so "Sorry." and
+    # "Sorry?" are caught the same way as "Sorry".
+    _normalized = re.sub(r"[^\w]", "", ivr_text).lower()
+    if len(words) == 1 and _normalized in _NOISE_WORDS:
         logger.debug("pipeline.noise_filtered", text=ivr_text)
         return "", None
 
-    logger.info("pipeline.ivr_said", call_id=session.call_id, text=ivr_text)
+    logger.info("IVR", call_id=session.call_id, text=ivr_text)
 
     full_reply = await _execute_llm_turn(websocket, session, ivr_text, system_prompt)
 
-    # LLM chose to wait silently — suppress TTS and history recording
+    # LLM chose to wait silently — return ivr_text so handler can record it in history
     if full_reply and _SILENT_RE.match(full_reply):
-        logger.debug("pipeline.silent_wait", call_id=session.call_id, ivr_text=ivr_text)
-        return "", None
+        logger.info("BOT", call_id=session.call_id, action="[SILENT]")
+        return ivr_text, full_reply
+
+    # Log what the agent is sending back (text, DTMF, or claim result)
+    dtmf_m = _DTMF_RE.search(full_reply)
+    claim_m = _CLAIM_RE.search(full_reply)
+    if dtmf_m:
+        logger.info("BOT", call_id=session.call_id, action="DTMF", digits=dtmf_m.group(1).replace(" ", ""))
+    elif claim_m:
+        logger.info("BOT", call_id=session.call_id, action="CLAIM_RESULT", data=full_reply[:200])
+    else:
+        logger.info("BOT", call_id=session.call_id, action="SPEAK", text=full_reply)
 
     return ivr_text, full_reply
 
@@ -169,9 +182,22 @@ async def _execute_llm_turn(
     # session.speaking is managed INSIDE _stream_sentence — set True only when
     # the first real audio frame is about to be emitted (not during LLM latency).
     producer_task = asyncio.create_task(llm_producer())
-    await tts_consumer()
-    full_response = await producer_task
-    session.speaking = False
+    try:
+        await tts_consumer()
+        full_response = await producer_task
+    except Exception:
+        # Always cancel the producer so the async with client.stream() context
+        # closes the HTTP connection back to the pool instead of leaking it.
+        # Under batch load, leaked connections exhaust the pool and cause all
+        # subsequent calls to time out.
+        producer_task.cancel()
+        try:
+            await producer_task
+        except (asyncio.CancelledError, Exception):
+            pass
+        raise
+    finally:
+        session.speaking = False
 
     # Handle special-mode responses (DTMF / CLAIM_RESULT)
     dtmf_match = _DTMF_RE.search(full_response)
@@ -297,7 +323,7 @@ async def send_clear(websocket: "WebSocket", session: CallSession) -> None:
 
 # ── Tag extraction helpers ────────────────────────────────────────────────────
 
-def extract_claim_result(llm_response: str) -> tuple[dict | None, str]:
+def extract_claim_result(llm_response: str) -> tuple[dict | list | None, str]:
     m = _CLAIM_RE.search(llm_response)
     if not m:
         return None, llm_response
@@ -315,3 +341,8 @@ def extract_dtmf(llm_response: str) -> tuple[str | None, str]:
         return None, llm_response
     digits = m.group(1).replace(" ", "")
     return digits, _DTMF_RE.sub("", llm_response).strip()
+
+
+def is_silent_reply(reply: str | None) -> bool:
+    """True when the LLM emitted a [SILENT] / *wait* marker instead of real output."""
+    return bool(reply and _SILENT_RE.match(reply))

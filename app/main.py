@@ -7,12 +7,40 @@ Run with:
 Twilio TwiML should point at:
     <Response><Connect><Stream url="wss://yourdomain/ws/media-stream/{call_id}" /></Connect></Response>
 """
+import logging
+import sys
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import structlog
 from fastapi import FastAPI
+
+
+def _configure_logging() -> None:
+    """
+    Wire structlog → stdlib logging → stdout so every INFO+ log is visible
+    in the uvicorn terminal window with a readable timestamp + level prefix.
+    """
+    logging.basicConfig(
+        format="%(message)s",
+        stream=sys.stdout,
+        level=logging.INFO,
+        force=True,
+    )
+    structlog.configure(
+        processors=[
+            structlog.stdlib.add_log_level,
+            structlog.processors.TimeStamper(fmt="%H:%M:%S", utc=False),
+            structlog.dev.ConsoleRenderer(colors=True),
+        ],
+        wrapper_class=structlog.make_filtering_bound_logger(logging.INFO),
+        logger_factory=structlog.PrintLoggerFactory(file=sys.stdout),
+        cache_logger_on_first_use=True,
+    )
+
+
+_configure_logging()
 
 from config import settings
 from api.routes import calls, recordings, health
@@ -36,6 +64,7 @@ async def lifespan(app: FastAPI):
 
     await openai_startup(
         api_key=settings.LLM_API_KEY,
+        base_url=settings.LLM_BASE_URL,
         max_connections=settings.HTTP_MAX_CONNECTIONS,
         keepalive=settings.HTTP_KEEPALIVE_CONNECTIONS,
     )

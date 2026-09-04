@@ -1,22 +1,27 @@
 """
 Claim-status + outbound call REST endpoints.
 
-POST /calls/claim-status   — initiate an insurance IVR call
-GET  /calls/{call_id}/result — poll for extracted claim data
-POST /calls/outbound       — generic outbound call
-GET|POST /twiml/{call_id}  — TwiML webhook served to Twilio on answer
+POST /calls/claim-status        — initiate an insurance IVR call
+GET  /calls/{call_id}/result    — poll for extracted claim data
+GET  /calls/{call_id}/recording — download local MP3 recording
+GET  /calls/{call_id}/transcript — download formatted transcript as .txt
+POST /calls/outbound            — generic outbound call
+GET|POST /twiml/{call_id}       — TwiML webhook served to Twilio on answer
 """
 import uuid
+from pathlib import Path
 
 import structlog
-from fastapi import APIRouter, Request
-from fastapi.responses import Response
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import FileResponse, PlainTextResponse, Response
 from pydantic import BaseModel
 from twilio.rest import Client
 
 from config import settings
 from domain.models.claim import ClaimStatusRequest
 from services import claim_status_service, outbound_service
+from api.routes.recordings import RECORDINGS_DIR
+from infrastructure.redis.session_store import store as session_store
 
 logger = structlog.get_logger()
 router = APIRouter()
@@ -59,6 +64,68 @@ async def get_call_result(call_id: str):
     return result
 
 
+@router.get("/calls/{call_id}/recording")
+async def download_recording(call_id: str):
+    """Serve the locally saved MP3 recording for a call.
+
+    The Twilio recording URL requires Twilio credentials, so the recording
+    callback downloads the file to logs/recordings/{call_sid}.mp3.
+    The call_sid is persisted in a 7-day index so this works long after
+    the short-lived call session expires.
+    """
+    # Prefer the long-lived index; fall back to the active session for in-flight calls.
+    call_sid = await session_store.get_recording_index(call_id)
+    if not call_sid:
+        session = await claim_status_service.get_session(call_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="Call not found.")
+        call_sid = session.get("call_sid")
+    if not call_sid:
+        raise HTTPException(status_code=404, detail="No call SID recorded for this call.")
+
+    local_path = RECORDINGS_DIR / f"{call_sid}.mp3"
+    if not local_path.exists():
+        raise HTTPException(status_code=404, detail="Recording not yet available — try again shortly.")
+
+    return FileResponse(
+        path=str(local_path),
+        media_type="audio/mpeg",
+        filename=f"recording_{call_id}.mp3",
+        headers={"Content-Disposition": f'attachment; filename="recording_{call_id}.mp3"'},
+    )
+
+
+@router.get("/calls/{call_id}/transcript")
+async def download_transcript(call_id: str):
+    """Return the formatted call transcript as a downloadable .txt file.
+
+    The transcript is persisted in a 7-day key so it remains downloadable
+    long after the short-lived call session expires.
+    """
+    # Prefer the long-lived transcript key.
+    transcript = await session_store.get_transcript(call_id)
+    if not transcript:
+        # Fall back to the active session result for very recent calls.
+        session = await claim_status_service.get_session(call_id)
+        if not session:
+            raise HTTPException(status_code=404, detail="Call not found.")
+        result = session.get("result") or {}
+        transcript = result.get("formatted_transcript") or ""
+        if not transcript:
+            status = session.get("result_status", "pending")
+            detail = (
+                "Call still in progress — transcript not yet available."
+                if status == "pending"
+                else "No transcript available for this call."
+            )
+            raise HTTPException(status_code=404, detail=detail)
+
+    return PlainTextResponse(
+        content=transcript,
+        headers={"Content-Disposition": f'attachment; filename="transcript_{call_id}.txt"'},
+    )
+
+
 # ── Outbound (generic) ────────────────────────────────────────────────────────
 
 class OutboundCallRequest(BaseModel):
@@ -74,6 +141,45 @@ async def initiate_outbound(req: OutboundCallRequest):
     twiml_url = f"{settings.PUBLIC_BASE_URL}/twiml/{call_id}"
     call_sid = outbound_service.dial(req.to, twiml_url)
     return {"call_id": call_id, "call_sid": call_sid}
+
+
+# ── Twilio call status callback ───────────────────────────────────────────────
+# Fires for calls that never connect (no-answer, busy, failed, canceled).
+# These calls never open the WebSocket, so handler._finalize() is never called
+# and active_calls.decrement() would never run — causing the concurrency
+# counter to leak and the batch consumer to block indefinitely.
+# Only these non-connected statuses are subscribed (status_callback_event);
+# "completed" is deliberately excluded so _finalize() remains the sole
+# decrement path for calls that did connect.
+
+_NO_CONNECT_STATUSES = {"no-answer", "busy", "failed", "canceled"}
+
+
+@router.post("/calls/status/{call_id}")
+async def call_status_callback(call_id: str, request: Request):
+    form = await request.form()
+    call_status = str(form.get("CallStatus", ""))
+
+    logger.info("twilio.call_status", call_id=call_id, status=call_status)
+
+    if call_status in _NO_CONNECT_STATUSES:
+        # Release the concurrency slot — the WebSocket will never open.
+        from infrastructure.rabbitmq.consumer import active_calls
+        active_calls.decrement()
+
+        # Mark the session failed and publish the result to the backend so
+        # the call doesn't stay PENDING and block the batch from completing.
+        session = await claim_status_service.get_session(call_id)
+        if session and session.get("result_status") == "pending":
+            await claim_status_service.fail_session(call_id, [])
+
+        logger.info(
+            "twilio.call_never_connected",
+            call_id=call_id,
+            call_status=call_status,
+        )
+
+    return Response(content="", status_code=204)
 
 
 # ── TwiML webhook ─────────────────────────────────────────────────────────────

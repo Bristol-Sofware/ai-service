@@ -36,6 +36,7 @@ class ClaimStatusResult(BaseModel):
     disposition: str | None = None        # paid via EFT, check, etc.
     reference_number: str | None = None
     denial_reason: str | None = None
+    claims: list[dict] | None = None      # populated when IVR returns multiple claims
     raw_transcript: list[dict] = []
     formatted_transcript: str | None = None
 

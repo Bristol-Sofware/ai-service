@@ -144,6 +144,7 @@ class CallDispatchConsumer:
             except Exception as exc:
                 if self._running:
                     logger.error("dispatch_consumer.loop_error", error=str(exc))
+                    self._conn.close()  # force clean reconnect on next iteration
                     time.sleep(5)
 
     # ------------------------------------------------------------------
@@ -218,9 +219,17 @@ class CallDispatchConsumer:
         call_sid = self._initiate_twilio_call(call_id, msg)
         if call_sid is None:
             try:
-                self._run_async(store.update(call_id, {"result_status": "failed"}))
-            except Exception:
-                pass
+                from services import claim_status_service
+                self._run_async(
+                    claim_status_service.fail_session(call_id, []),
+                    timeout=15.0,
+                )
+            except Exception as _fe:
+                logger.warning(
+                    "dispatch_consumer.fail_session_error",
+                    call_id=call_id,
+                    error=str(_fe),
+                )
             logger.error("dispatch_consumer.twilio_initiation_failed", call_id=call_id)
             ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
             return
@@ -250,25 +259,28 @@ class CallDispatchConsumer:
         from domain.models.claim import ClaimStatusRequest
         from domain.models.claim_context import ClaimContext
 
+        # Use `or ""` (not the dict.get default) so that JSON null values
+        # are coerced to "" just like absent keys — the default only fires
+        # when the key is missing, not when the value is null.
         req = ClaimStatusRequest(
-            patient_name=msg.get("patient_name", ""),
-            patient_date_of_birth=msg.get("patient_date_of_birth", ""),
-            patient_address=msg.get("patient_address", ""),
-            insurance_name=msg.get("insurance_name", ""),
-            insurance_phone_number=msg.get("insurance_phone_number", ""),
-            patient_primary_insurance_policy_id=msg.get("patient_primary_insurance_policy_id", ""),
-            provider_name=msg.get("provider_name", ""),
-            provider_npi=msg.get("provider_npi", ""),
-            provider_ptan=msg.get("provider_ptan", ""),
-            provider_tax_id=msg.get("provider_tax_id", ""),
-            provider_phone_number=msg.get("provider_phone_number", ""),
-            provider_practice_name=msg.get("provider_practice_name", ""),
-            provider_practice_address=msg.get("provider_practice_address", ""),
-            provider_practice_npi=msg.get("provider_practice_npi", ""),
-            procedure_date=msg.get("procedure_date", ""),
-            claim_billed_amount=msg.get("claim_billed_amount", "0"),
-            provider_callback_number=msg.get("provider_callback_number", ""),
-            call_id=str(msg.get("call_id", "")),
+            patient_name=msg.get("patient_name") or "",
+            patient_date_of_birth=msg.get("patient_date_of_birth") or "",
+            patient_address=msg.get("patient_address") or "",
+            insurance_name=msg.get("insurance_name") or "",
+            insurance_phone_number=msg.get("insurance_phone_number") or "",
+            patient_primary_insurance_policy_id=msg.get("patient_primary_insurance_policy_id") or "",
+            provider_name=msg.get("provider_name") or "",
+            provider_npi=msg.get("provider_npi") or "",
+            provider_ptan=msg.get("provider_ptan") or "",
+            provider_tax_id=msg.get("provider_tax_id") or "",
+            provider_phone_number=msg.get("provider_phone_number") or "",
+            provider_practice_name=msg.get("provider_practice_name") or "",
+            provider_practice_address=msg.get("provider_practice_address") or "",
+            provider_practice_npi=msg.get("provider_practice_npi") or "",
+            procedure_date=msg.get("procedure_date") or "",
+            claim_billed_amount=msg.get("claim_billed_amount") or "0",
+            provider_callback_number=msg.get("provider_callback_number") or "",
+            call_id=str(msg.get("call_id") or ""),
         )
         ctx = ClaimContext.from_request(req)
 
@@ -316,6 +328,9 @@ class CallDispatchConsumer:
                 to=phone,
                 from_=settings.TWILIO_PHONE_NUMBER,
                 url=twiml_url,
+                status_callback=f"{settings.PUBLIC_BASE_URL}/calls/status/{call_id}",
+                status_callback_method="POST",
+                status_callback_event=["no-answer", "busy", "failed", "canceled"],
                 record=True,
                 recording_channels="mono",
                 recording_status_callback=f"{settings.PUBLIC_BASE_URL}/recordings/callback",

@@ -19,10 +19,14 @@ def get_client() -> httpx.AsyncClient:
     return _client
 
 
-async def startup(api_key: str, max_connections: int = 200, keepalive: int = 50) -> None:
+async def startup(api_key: str, base_url: str = "https://api.openai.com", max_connections: int = 200, keepalive: int = 50) -> None:
     global _client
+    # Normalize: strip trailing /v1 so all paths can use /v1/... consistently.
+    _base = base_url.rstrip("/")
+    if _base.endswith("/v1"):
+        _base = _base[:-3]
     _client = httpx.AsyncClient(
-        base_url="https://api.openai.com",
+        base_url=_base,
         headers={
             "Authorization": f"Bearer {api_key}",
             "User-Agent": "IVR-Agent/2.0",
@@ -34,7 +38,7 @@ async def startup(api_key: str, max_connections: int = 200, keepalive: int = 50)
             keepalive_expiry=30.0,
         ),
     )
-    logger.info("openai_client.started", max_connections=max_connections)
+    logger.info("openai_client.started", base_url=_base, max_connections=max_connections)
 
 
 async def shutdown() -> None:

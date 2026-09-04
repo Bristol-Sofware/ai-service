@@ -71,6 +71,8 @@ async def get_session(call_id: str) -> dict | None:
 
 async def update_call_sid(call_id: str, call_sid: str) -> None:
     await store.update(call_id, {"call_sid": call_sid})
+    # Long-lived index so the recording endpoint works after the session TTL.
+    await store.set_recording_index(call_id, call_sid)
 
 
 async def update_ivr_state(call_id: str, state: Any) -> None:
@@ -94,6 +96,9 @@ async def complete_session(
         call_id,
         {"result_status": "complete", "result": result.model_dump()},
     )
+    # Long-lived transcript so downloads work after the session TTL.
+    if result.formatted_transcript:
+        await store.set_transcript(call_id, result.formatted_transcript)
     logger.info("claim_status.completed", call_id=call_id)
     await _maybe_publish(call_id, "completed", session, result)
 
@@ -121,6 +126,37 @@ async def update_recording_url(call_sid: str, recording_url: str) -> None:
         return
     await store.update(call_id, {"recording_url": recording_url})
     logger.info("recording.session_url_updated", call_sid=call_sid, call_id=call_id)
+
+
+async def publish_recording_update(call_sid: str, recording_url: str) -> None:
+    """Publish a recording-only update to the backend after the Twilio callback.
+
+    The main result message is published at call finalization — often before
+    Twilio POSTs the recording callback. This separate message lets the backend
+    consumer patch the recording_url without reprocessing the whole result.
+    """
+    if _publisher is None:
+        return
+    call_id = await store.get_sid_index(call_sid)
+    if not call_id:
+        return
+    session = await store.get(call_id)
+    if not session:
+        return
+    dispatch = session.get("dispatch")
+    if not dispatch:
+        return  # REST-initiated call — no backend Calls row to patch
+
+    result_msg = {
+        "event": "call.recording",
+        "call_id": dispatch.get("call_id"),
+        "batch_id": dispatch.get("batch_id"),
+        "recording_url": recording_url,
+    }
+    loop = asyncio.get_event_loop()
+    ok = await loop.run_in_executor(None, _publisher.publish_result, result_msg)
+    if not ok:
+        logger.error("recording.publish_update_failed", call_sid=call_sid)
 
 
 async def get_result(call_id: str) -> dict | None:
@@ -168,7 +204,7 @@ async def _maybe_publish(
         except Exception:
             pass
 
-    _skip = {"call_id", "status", "raw_transcript"}
+    _skip = {"call_id", "status", "raw_transcript", "formatted_transcript"}
     collected_fields = {
         k: v
         for k, v in result.model_dump().items()

@@ -68,7 +68,7 @@ _TAX_ID_RE = re.compile(
     r"\btax\s+id\b|\btax\s+identification\b|\bfederal\s+tax\b", re.IGNORECASE
 )
 _MEMBER_ID_RE = re.compile(
-    r"\bsponsor\s+number\b|\bmember\s+id\b|\bbeneficiary\b", re.IGNORECASE
+    r"\bsponsor\s+number\b|\bmember\s+id\b|\bbeneficiary\b|\bcustomer\s+id\b", re.IGNORECASE
 )
 _CONFIRMATION_RE = re.compile(
     r"\bcorrect\?|\bis that correct\b|\bdid i hear\b|\bis that right\b|\bright\?",
@@ -100,7 +100,13 @@ def infer_next_state(text: str, current_state: "IVRState") -> "IVRState":
     if _MEMBER_ID_RE.search(text):
         return IVRState.MEMBER_ID
     if _MAIN_MENU_RE.search(text):
-        return IVRState.MAIN_MENU
+        # Don't regress from late-stage states back to MAIN_MENU. "press 1"
+        # appears in many IVR result announcements ("your claim is paid. Press
+        # 1 to repeat") — that must not clobber a CLAIM_RESULT or CONFIRMATION
+        # state that was just detected on the same turn.
+        _no_regress = {"claim_result", "confirmation", "complete", "failed"}
+        if current_state.value not in _no_regress:
+            return IVRState.MAIN_MENU
     return current_state
 
 
@@ -133,6 +139,10 @@ def build_system_prompt(session: "CallSession") -> str:
 
     ctx = session.claim_context
 
+    # Pre-compute digits-only version of member ID so the LLM can compare
+    # IVR readbacks (which use dashes/grouping) without re-stripping letters.
+    _policy_digits = re.sub(r"[^0-9]", "", ctx.insurance.policy_id)
+
     # Build the billed amount as DTMF digits (strip $ and decimal point).
     _billed_digits = re.sub(r"[^\d]", "", ctx.claim.billed_amount)
 
@@ -146,8 +156,23 @@ def build_system_prompt(session: "CallSession") -> str:
 
     claim_result_json = _build_claim_result_json(session.template_fields)
 
-    claim_section = f"""
+    multi_claim_note = ""
+    if session.expected_claim_count > 1:
+        collected = len(session.collected_claims)
+        remaining = session.expected_claim_count - collected
+        multi_claim_note = f"""
 ==========================================================
+MULTI-CLAIM SESSION
+==========================================================
+The IVR announced {session.expected_claim_count} claims total. {collected} collected so far, {remaining} remaining.
+- Output <CLAIM_RESULT> for each new top-level claim announcement.
+- When asked "would you like claim line details?" or similar → say No and move on to the next claim.
+  Line-detail readings inflate the claim count and cause early call termination.
+- The call continues until all {session.expected_claim_count} claims are collected.
+"""
+
+    claim_section = f"""
+{multi_claim_note}==========================================================
 CLAIM CONTEXT
 ==========================================================
 
@@ -160,6 +185,7 @@ PATIENT:
 INSURANCE:
   Name: {ctx.insurance.name}
   Policy ID / Sponsor Number / DBN: {ctx.insurance.policy_id}
+  Policy ID digits only (for DTMF entry and confirming IVR readback): {_policy_digits}
 
 PROVIDER:
   Name: {ctx.provider.name}
@@ -186,11 +212,14 @@ CURRENT IVR STATE
 CLAIM RESULT FORMAT (OVERRIDES ALL EARLIER FORMATS — USE THIS ONLY)
 ==========================================================
 
-When the IVR announces the final claim result, output IMMEDIATELY and ONLY:
+For each claim the IVR announces, output IMMEDIATELY and ONLY:
 
 <CLAIM_RESULT>
 {claim_result_json}
 </CLAIM_RESULT>
+
+For multiple claims: output one <CLAIM_RESULT> block per claim as each is announced.
+The call continues after intermediate claims — output the next <CLAIM_RESULT> when the IVR reads the next claim.
 
 Populate ONLY what the IVR explicitly stated. Use null for fields not mentioned.
 "status" must be one of: paid, pending, processing, denied, rejected, returned, duplicate, not_found, unable_to_locate

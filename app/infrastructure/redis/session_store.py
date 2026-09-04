@@ -86,6 +86,40 @@ class SessionStore:
             return await self._redis.get(key)
         return self._memory.get("__sid__" + call_sid)
 
+    # ── Long-lived download indexes (7-day TTL) ───────────────────────────
+    # These survive well beyond the main session TTL so recordings and
+    # transcripts remain downloadable from the frontend hours/days after a call.
+
+    _DOWNLOAD_TTL = 86_400 * 7  # 7 days
+
+    async def set_recording_index(self, call_id: str, call_sid: str) -> None:
+        """Persist call_id → call_sid mapping for recording downloads."""
+        key = "ivr:rec:" + call_id
+        if self._redis:
+            await self._redis.setex(key, self._DOWNLOAD_TTL, call_sid)
+        else:
+            self._memory["__rec__" + call_id] = call_sid
+
+    async def get_recording_index(self, call_id: str) -> str | None:
+        key = "ivr:rec:" + call_id
+        if self._redis:
+            return await self._redis.get(key)
+        return self._memory.get("__rec__" + call_id)
+
+    async def set_transcript(self, call_id: str, transcript: str) -> None:
+        """Persist the formatted transcript for download after session expiry."""
+        key = "ivr:transcript:" + call_id
+        if self._redis:
+            await self._redis.setex(key, self._DOWNLOAD_TTL, transcript)
+        else:
+            self._memory["__transcript__" + call_id] = transcript
+
+    async def get_transcript(self, call_id: str) -> str | None:
+        key = "ivr:transcript:" + call_id
+        if self._redis:
+            return await self._redis.get(key)
+        return self._memory.get("__transcript__" + call_id)
+
 
 # Module-level singleton — shared across all requests in one process.
 store = SessionStore()

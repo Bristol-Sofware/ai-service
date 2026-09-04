@@ -24,6 +24,8 @@ class CallSession:
         "claim_context",
         "template_fields",
         "started_at",
+        "expected_claim_count",
+        "collected_claims",
     )
 
     def __init__(self, call_id: str, call_sid: str, stream_sid: str) -> None:
@@ -43,3 +45,5 @@ class CallSession:
         self.claim_context: ClaimContext | None = None
         self.template_fields: list = []
         self.started_at: float = time.monotonic()
+        self.expected_claim_count: int = 0
+        self.collected_claims: list[dict] = []

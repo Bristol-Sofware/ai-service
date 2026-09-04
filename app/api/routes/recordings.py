@@ -35,9 +35,12 @@ async def recording_callback(request: Request):
     mp3_url = recording_url if recording_url.endswith(".mp3") else recording_url + ".mp3"
     local_path = str(RECORDINGS_DIR / f"{call_sid}.mp3")
 
-    # Attach recording URL to the active session so it can be included
-    # in the result message published to the backend.
+    # Attach recording URL to the active session and publish a patch message
+    # to the backend. The main result was published at finalization (often
+    # before Twilio POSTs this callback), so recording_url would be null
+    # without this separate update.
     await claim_status_service.update_recording_url(call_sid, mp3_url)
+    await claim_status_service.publish_recording_update(call_sid, mp3_url)
 
     try:
         import httpx

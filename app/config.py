@@ -86,7 +86,7 @@ class Settings:
 
     # ── Concurrency / dialer limits ───────────────────────────────────────
     # How many calls the AI service processes concurrently.
-    AI_MAX_CONCURRENT_CALLS: int = field(default_factory=lambda: _env_int("AI_MAX_CONCURRENT_CALLS", 10))
+    AI_MAX_CONCURRENT_CALLS: int = field(default_factory=lambda: _env_int("AI_MAX_CONCURRENT_CALLS", 3))
     # pika prefetch — keep at 1 so calls are dispatched one at a time per worker.
     RABBITMQ_PREFETCH: int = field(default_factory=lambda: _env_int("RABBITMQ_PREFETCH", 1))
 
