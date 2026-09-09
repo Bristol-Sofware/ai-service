@@ -2,11 +2,12 @@
 from pathlib import Path
 
 import structlog
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 
 from config import settings
 from services import claim_status_service
+from api.routes.calls import validate_twilio_signature
 
 logger = structlog.get_logger()
 router = APIRouter()
@@ -15,7 +16,10 @@ RECORDINGS_DIR = Path("logs") / "recordings"
 
 
 @router.post("/recordings/callback")
-async def recording_callback(request: Request):
+async def recording_callback(
+    request: Request,
+    _: None = Depends(validate_twilio_signature),
+):
     form = await request.form()
     call_sid = form.get("CallSid", "")
     recording_url = str(form.get("RecordingUrl", ""))
@@ -45,14 +49,19 @@ async def recording_callback(request: Request):
     try:
         import httpx
         RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
+        total_bytes = 0
         async with httpx.AsyncClient(timeout=120.0) as client:
-            resp = await client.get(
+            async with client.stream(
+                "GET",
                 mp3_url,
                 auth=(settings.TWILIO_ACCOUNT_SID, settings.TWILIO_AUTH_TOKEN),
-            )
-            resp.raise_for_status()
-        Path(local_path).write_bytes(resp.content)
-        logger.info("recording.saved", path=local_path, bytes=len(resp.content))
+            ) as resp:
+                resp.raise_for_status()
+                with open(local_path, "wb") as f:
+                    async for chunk in resp.aiter_bytes(chunk_size=65536):
+                        f.write(chunk)
+                        total_bytes += len(chunk)
+        logger.info("recording.saved", path=local_path, bytes=total_bytes)
     except Exception as exc:
         logger.error("recording.download_failed", call_sid=call_sid, error=str(exc))
         local_path = None

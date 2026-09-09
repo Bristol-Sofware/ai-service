@@ -89,7 +89,7 @@ async def lifespan(app: FastAPI):
     from infrastructure.rabbitmq.consumer import CallDispatchConsumer
 
     _dispatch_consumer = CallDispatchConsumer()
-    _dispatch_consumer._loop = asyncio.get_event_loop()
+    _dispatch_consumer._loop = asyncio.get_running_loop()
     consumer_thread = threading.Thread(
         target=_dispatch_consumer.start,
         daemon=True,
@@ -133,4 +133,4 @@ if __name__ == "__main__":
     try:
         uvicorn.run("main:app", host="0.0.0.0", port=int(settings.PORT), reload=True, workers=1)
     except Exception as e:
-        print(f"An error occurred: {e}", "error", 0)
+        logger.error("startup.failed", error=str(e))

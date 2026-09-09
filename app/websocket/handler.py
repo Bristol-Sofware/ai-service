@@ -112,6 +112,8 @@ _MULTI_CLAIM_RE = re.compile(r"\bfound\s+(\w+)\s+claims?\b", re.IGNORECASE)
 _WORD_TO_NUM: dict[str, int] = {
     "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
     "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15,
+    "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19, "twenty": 20,
 }
 
 

@@ -12,19 +12,36 @@ import uuid
 from pathlib import Path
 
 import structlog
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse, Response
 from pydantic import BaseModel
+from twilio.request_validator import RequestValidator
 from twilio.rest import Client
 
 from config import settings
 from domain.models.claim import ClaimStatusRequest
 from services import claim_status_service, outbound_service
-from api.routes.recordings import RECORDINGS_DIR
 from infrastructure.redis.session_store import store as session_store
 
 logger = structlog.get_logger()
 router = APIRouter()
+
+RECORDINGS_DIR = Path("logs") / "recordings"
+
+
+async def validate_twilio_signature(request: Request) -> None:
+    """Reject webhook calls whose X-Twilio-Signature does not verify."""
+    validator = RequestValidator(settings.TWILIO_AUTH_TOKEN)
+    signature = request.headers.get("X-Twilio-Signature", "")
+    url = str(request.url)
+    if request.method in ("POST", "PUT"):
+        form = await request.form()
+        params = dict(form)
+    else:
+        params = {}
+    if not validator.validate(url, params, signature):
+        logger.warning("twilio.invalid_signature", url=url)
+        raise HTTPException(status_code=403, detail="Invalid Twilio signature")
 
 
 # ── Claim-status ──────────────────────────────────────────────────────────────
@@ -35,15 +52,25 @@ async def initiate_claim_status(req: ClaimStatusRequest):
 
     twiml_url = f"{settings.PUBLIC_BASE_URL}/twiml/{call_id}"
     client = Client(settings.TWILIO_ACCOUNT_SID, settings.TWILIO_AUTH_TOKEN)
-    call = client.calls.create(
-        to=req.insurance_phone_number,
-        from_=settings.TWILIO_PHONE_NUMBER,
-        url=twiml_url,
-        record=True,
-        recording_channels="mono",
-        recording_status_callback=f"{settings.PUBLIC_BASE_URL}/recordings/callback",
-        recording_status_callback_method="POST",
-    )
+    try:
+        call = client.calls.create(
+            to=req.insurance_phone_number,
+            from_=settings.TWILIO_PHONE_NUMBER,
+            url=twiml_url,
+            record=True,
+            recording_channels="mono",
+            recording_status_callback=f"{settings.PUBLIC_BASE_URL}/recordings/callback",
+            recording_status_callback_method="POST",
+        )
+    except Exception as exc:
+        logger.error(
+            "claim_status.twilio_create_failed",
+            call_id=call_id,
+            error=str(exc),
+        )
+        await claim_status_service.fail_session(call_id, [])
+        raise HTTPException(status_code=502, detail=f"Failed to initiate Twilio call: {exc}")
+
     await claim_status_service.update_call_sid(call_id, call.sid)
 
     logger.info(
@@ -60,7 +87,7 @@ async def initiate_claim_status(req: ClaimStatusRequest):
 async def get_call_result(call_id: str):
     result = await claim_status_service.get_result(call_id)
     if result is None:
-        return {"error": "call_id not found"}
+        raise HTTPException(status_code=404, detail="call_id not found")
     return result
 
 
@@ -185,7 +212,11 @@ async def call_status_callback(call_id: str, request: Request):
 # ── TwiML webhook ─────────────────────────────────────────────────────────────
 
 @router.api_route("/twiml/{call_id}", methods=["GET", "POST"])
-async def twiml_webhook(call_id: str, request: Request):
+async def twiml_webhook(
+    call_id: str,
+    request: Request,
+    _: None = Depends(validate_twilio_signature),
+):
     ws_url = (
         settings.PUBLIC_BASE_URL
         .replace("https://", "wss://")

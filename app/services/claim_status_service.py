@@ -25,6 +25,7 @@ from twilio.rest import Client
 from config import settings
 from domain.models.claim import ClaimStatusRequest, ClaimStatusResult
 from infrastructure.redis.session_store import store
+from services.summary_service import generate_call_summary
 from utils.transcript import format_call_transcript
 
 if TYPE_CHECKING:
@@ -153,7 +154,7 @@ async def publish_recording_update(call_sid: str, recording_url: str) -> None:
         "batch_id": dispatch.get("batch_id"),
         "recording_url": recording_url,
     }
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     ok = await loop.run_in_executor(None, _publisher.publish_result, result_msg)
     if not ok:
         logger.error("recording.publish_update_failed", call_sid=call_sid)
@@ -168,7 +169,7 @@ async def get_result(call_id: str) -> dict | None:
 
 async def hangup(call_sid: str) -> None:
     """Hang up the Twilio call — runs in default executor to avoid blocking."""
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     await loop.run_in_executor(None, _hangup_sync, call_sid)
 
 
@@ -227,6 +228,12 @@ async def _maybe_publish(
         if root_field_key != "disposition":
             collected_fields.pop("disposition", None)
 
+    summary_text, ai_additional_claim_info = await generate_call_summary(
+        formatted_transcript=result.formatted_transcript,
+        collected_fields=collected_fields,
+        claim_context=(session or {}).get("claim_context"),
+    )
+
     result_msg = {
         "call_id": dispatch.get("call_id"),
         "batch_id": dispatch.get("batch_id"),
@@ -238,13 +245,14 @@ async def _maybe_publish(
         "recording_url": (session or {}).get("recording_url"),
         "primary_info": result.disposition,
         "collected_fields": collected_fields,
-        "call_overview_summary": None,
+        "call_overview_summary": summary_text,
+        "ai_additional_claim_info": ai_additional_claim_info or None,
         "transcript": result.raw_transcript,
         "formatted_transcript": result.formatted_transcript,
         "completed_at": datetime.now(timezone.utc).isoformat(),
     }
 
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     ok = await loop.run_in_executor(None, _publisher.publish_result, result_msg)
     if not ok:
         logger.error("claim_status.publish_result_failed", call_id=call_id)
